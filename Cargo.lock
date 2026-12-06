@@ -2677,6 +2677,7 @@ name = "relating-connectors"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "csv",
  "relating-core",
  "relating-ingest",
  "reqwest",
@@ -2768,6 +2769,7 @@ dependencies = [
  "relating-ai",
  "relating-core",
  "relating-graph",
+ "relating-memory",
  "relating-metadata",
  "relating-migrate",
  "relating-retrieval",
@@ -2779,6 +2781,20 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "relating-memory"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "relating-core",
+ "relating-graph",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "uuid",
 ]
 
 [[package]]
@@ -2881,6 +2897,7 @@ dependencies = [
  "relating-graph",
  "relating-ingest",
  "relating-mcp",
+ "relating-memory",
  "relating-metadata",
  "relating-migrate",
  "relating-portability",

@@ -23,9 +23,28 @@ Rule highlights: `R-APOC`/`R-PROC` (procedures must exist on target),
 are transforms), `R-URI` (plaintext needs review), `R-MULTI` (multi-statement
 strings), `R-NOPARAMS` (bind literals).
 
-Scanner limits (stated): Python/TypeScript/JavaScript/Java/Go/Rust sources
-plus `.cypher` files; skips VCS, dependency, and build directories; 1 MB per
-file; 5000 files and 2000 queries per scan; no symlink escapes.
+Spark/GDS pre-flight rules (from the connector's known-issues page):
+
+- `R-GDS-CREATE` (review): `gds.graph.create*`/`project*` — the connector
+  runs the query twice (schema inference plus fetch), so the second run
+  fails with "already exists". Remediation: pass an explicit `.schema(...)`
+  or drop/guard the projection first.
+- `R-GDS-WRITE` (rewrite, breaking): GDS `write`/`mutate` modes are
+  rejected in connector read queries. Remediation names the `stream`
+  variant: stream, join in Spark, write back.
+- `R-GDS` (review): projection/write-mode GDS usage in application code
+  outside query strings. Stream-only usage stays quiet.
+- `R-GDS-PART` (review): an explicit Spark `partitions` read option —
+  GDS queries support a single partition only.
+- `R-DATABRICKS` (review): Databricks compute configuration — the
+  connector needs `Dedicated` (Single user) access mode with the
+  `Unrestricted` policy (`data_security_mode SINGLE_USER`); Unity
+  Catalog is supported in Dedicated mode only.
+
+Scanner limits (stated): Python/TypeScript/JavaScript/Java/Go/Rust sources,
+Terraform (`.tf`, for Databricks compute definitions), plus `.cypher` files;
+skips VCS, dependency, and build directories; 1 MB per file; 5000 files and
+2000 queries per scan; no symlink escapes.
 
 ## Target test runs
 

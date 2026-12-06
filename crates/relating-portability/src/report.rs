@@ -150,6 +150,11 @@ fn sarif_rule_name(rule_id: &str) -> &'static str {
         "R-URI" => "Encrypted Bolt URI",
         "R-TX" => "Explicit transaction usage",
         "R-DDL" => "Inline schema DDL",
+        "R-GDS" => "GDS usage in Spark reads",
+        "R-GDS-CREATE" => "GDS projection double-run",
+        "R-GDS-WRITE" => "GDS write/mutate mode rewrite",
+        "R-GDS-PART" => "GDS single-partition reads",
+        "R-DATABRICKS" => "Databricks Dedicated access mode",
         _ => "Portable Cypher",
     }
 }

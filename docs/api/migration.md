@@ -144,6 +144,29 @@ Tier RAM figures are documented estimates — confirm against the Aura console
 and measure index builds on staging. The Performance Advisor (R6) runs the
 same checks headlessly via `vectors` + `aura_tier` (see `advisor.md`).
 
+## Spark connector pre-flight (advisory, never blocking)
+
+The Neo4j Connector for Apache Spark requires one type per DataFrame column
+while Neo4j allows mixed types per property, so Spark reads of mixed
+properties fail with a `ClassCastException` unless the reader pins an
+explicit schema. Analysis samples up to 50 nodes per label (and per
+relationship type) and reports `spark_types` findings: conflicts are
+`REQUIRES_MANUAL_REVIEW` with a coercion-or-schema remediation, clean scans
+are `SUPPORTED`. These findings never become dry-run blockers — mixed types
+migrate to Aura untouched and only matter when Spark reads the graph back.
+
+- `GET /projects/{id}/migrations/spark-schema` — the sampled type report
+  (`columns` with observed/resolved Spark types, `conflicts`,
+  `recommended_strategy`) plus per-label copy-paste artifacts: a Scala
+  `StructType` for the connector's `.schema(...)` and a Spark SQL DDL
+  string for PySpark's `.schema("...")`. Conflicted columns resolve to
+  `STRING`, matching the connector's `schema.strategy=string` fallback.
+- `GET /projects/{id}/migrations/{mid}/spark-scripts` — the stored plan's
+  DDL rendered as indexed `script.N` write options (1-based, ascending),
+  the documented workaround for `schema.optimization.*` being ignored
+  with a custom `query` (connector 5.5+), plus a copy-paste write
+  fragment and usage note.
+
 ## Limits (stated, not silent)
 
 - `neo4j://` URIs follow Bolt routing (ROUTE → writer) like official

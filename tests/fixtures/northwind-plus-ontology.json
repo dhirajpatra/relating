@@ -1,0 +1,127 @@
+{
+  "_comment": "Fixed ontology for the NorthWind PLUS living-business template (relating-synth business simulator). Matches the simulator's labels and relationship types exactly: import via POST /projects/{id}/ontology/import, approve, then generate the template with POST /projects/{id}/synth/generate {template: northwind-plus, seed, materialize}. Every entity keys on uid, so migration DDL and Spark exports work out of the box. No LLM call involved.",
+  "entities": [
+    {
+      "label": "Customer",
+      "display_name": "Customer",
+      "description": "Business customer placing orders",
+      "properties": [
+        {"name": "uid", "data_type": "string", "is_primary_key": true},
+        {"name": "name", "data_type": "string"},
+        {"name": "city", "data_type": "string"},
+        {"name": "tier", "data_type": "string"}
+      ]
+    },
+    {
+      "label": "Product",
+      "display_name": "Product",
+      "description": "Sellable product with a unit price",
+      "properties": [
+        {"name": "uid", "data_type": "string", "is_primary_key": true},
+        {"name": "name", "data_type": "string"},
+        {"name": "sku", "data_type": "string"},
+        {"name": "unit_price", "data_type": "float"}
+      ]
+    },
+    {
+      "label": "InventoryLevel",
+      "display_name": "Inventory Level",
+      "description": "Per-product stock position driving reorders",
+      "properties": [
+        {"name": "uid", "data_type": "string", "is_primary_key": true},
+        {"name": "on_hand", "data_type": "integer"},
+        {"name": "reorder_point", "data_type": "integer"}
+      ]
+    },
+    {
+      "label": "Supplier",
+      "display_name": "Supplier",
+      "description": "Vendor quoting and fulfilling purchase orders",
+      "properties": [
+        {"name": "uid", "data_type": "string", "is_primary_key": true},
+        {"name": "name", "data_type": "string"},
+        {"name": "lead_days", "data_type": "integer"}
+      ]
+    },
+    {
+      "label": "CustomerOrder",
+      "display_name": "Customer Order",
+      "description": "Order a customer placed; fulfilled then shipped",
+      "properties": [
+        {"name": "uid", "data_type": "string", "is_primary_key": true},
+        {"name": "day", "data_type": "integer"},
+        {"name": "status", "data_type": "string"},
+        {"name": "total", "data_type": "float"}
+      ]
+    },
+    {
+      "label": "PurchaseOrder",
+      "display_name": "Purchase Order",
+      "description": "Restock order raised when inventory runs low",
+      "properties": [
+        {"name": "uid", "data_type": "string", "is_primary_key": true},
+        {"name": "day", "data_type": "integer"},
+        {"name": "status", "data_type": "string"},
+        {"name": "total", "data_type": "float"}
+      ]
+    },
+    {
+      "label": "Approval",
+      "display_name": "Approval",
+      "description": "One level of purchase-order approval",
+      "properties": [
+        {"name": "uid", "data_type": "string", "is_primary_key": true},
+        {"name": "level", "data_type": "integer"},
+        {"name": "approver", "data_type": "string"},
+        {"name": "decision", "data_type": "string"},
+        {"name": "day", "data_type": "integer"}
+      ]
+    },
+    {
+      "label": "Quotation",
+      "display_name": "Quotation",
+      "description": "Supplier response to a request for quotation",
+      "properties": [
+        {"name": "uid", "data_type": "string", "is_primary_key": true},
+        {"name": "quoted_price", "data_type": "float"},
+        {"name": "lead_days", "data_type": "integer"},
+        {"name": "accepted", "data_type": "boolean"}
+      ]
+    },
+    {
+      "label": "Delivery",
+      "display_name": "Delivery",
+      "description": "Inbound delivery fulfilling a purchase order",
+      "properties": [
+        {"name": "uid", "data_type": "string", "is_primary_key": true},
+        {"name": "day", "data_type": "integer"},
+        {"name": "received_complete", "data_type": "boolean"}
+      ]
+    },
+    {
+      "label": "Shipment",
+      "display_name": "Shipment",
+      "description": "Outbound shipment fulfilling a customer order",
+      "properties": [
+        {"name": "uid", "data_type": "string", "is_primary_key": true},
+        {"name": "day", "data_type": "integer"},
+        {"name": "carrier", "data_type": "string"},
+        {"name": "tracking", "data_type": "string"}
+      ]
+    }
+  ],
+  "relationships": [
+    {"rel_type": "PLACED", "source_label": "Customer", "target_label": "CustomerOrder", "description": "Customer placed the order"},
+    {"rel_type": "CONTAINS", "source_label": "CustomerOrder", "target_label": "Product", "description": "Order line: qty and unit_price live on the relationship"},
+    {"rel_type": "TRACKS", "source_label": "InventoryLevel", "target_label": "Product", "description": "Stock position for the product"},
+    {"rel_type": "ORDERS", "source_label": "PurchaseOrder", "target_label": "Product", "description": "Restock line: qty lives on the relationship"},
+    {"rel_type": "RFQ_SENT", "source_label": "PurchaseOrder", "target_label": "Supplier", "description": "Request for quotation sent to the supplier"},
+    {"rel_type": "QUOTED", "source_label": "Supplier", "target_label": "Quotation", "description": "Supplier responded with a quotation"},
+    {"rel_type": "FOR_PRODUCT", "source_label": "Quotation", "target_label": "Product", "description": "Quotation prices the product"},
+    {"rel_type": "BASED_ON", "source_label": "PurchaseOrder", "target_label": "Quotation", "description": "Purchase order accepts the quotation"},
+    {"rel_type": "REVIEWS", "source_label": "Approval", "target_label": "PurchaseOrder", "description": "Approval level reviewing the purchase order"},
+    {"rel_type": "FULFILLS", "source_label": "Delivery", "target_label": "PurchaseOrder", "description": "Delivery fulfills the purchase order"},
+    {"rel_type": "RESTOCKS", "source_label": "Delivery", "target_label": "Product", "description": "Delivery restocks the product: qty lives on the relationship"},
+    {"rel_type": "FULFILLED_BY", "source_label": "CustomerOrder", "target_label": "Shipment", "description": "Order fulfilled by the shipment"}
+  ]
+}

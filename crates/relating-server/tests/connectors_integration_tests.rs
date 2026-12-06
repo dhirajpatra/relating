@@ -334,6 +334,101 @@ async fn test_sql_sync_loads_graph_and_skips_unchanged() {
 }
 
 #[tokio::test]
+async fn test_lakehouse_sync_reads_mixed_files_incrementally() {
+    let (app, _dir) = setup_test_app().await;
+    let pid = create_project(&app, "Lake sync").await;
+    let lake = _dir.path().join("lake");
+    std::fs::create_dir(&lake).unwrap();
+    std::fs::write(
+        lake.join("2026-01-people.csv"),
+        "uid,name\np-1,Ada\np-2,Bob\n",
+    )
+    .unwrap();
+    std::fs::write(
+        lake.join("2026-02-people.json"),
+        r#"[{"uid": "p-3", "name": "Chen"}]"#,
+    )
+    .unwrap();
+
+    // Bad lakehouse configs fail at create time.
+    for config in [
+        json!({"path": "/nonexistent-lake-xyz"}),
+        json!({"path": lake.to_string_lossy(), "formats": ["parquet"]}),
+    ] {
+        let (status, _) = post_json(
+            &app,
+            format!("/api/v1/projects/{}/connectors", pid),
+            json!({"name": "bad-lake", "kind": "lakehouse", "config": config}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    let (status, conn) = post_json(
+        &app,
+        format!("/api/v1/projects/{}/connectors", pid),
+        json!({
+            "name": "lake", "kind": "lakehouse",
+            "config": {"path": lake.to_string_lossy()}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let cid = conn["id"].as_str().unwrap().to_string();
+    approve_person_ontology(&app, &pid).await;
+
+    // The probe reads one row and registers nothing.
+    let (status, probe) = post_json(
+        &app,
+        format!("/api/v1/projects/{}/connectors/{}/test", pid, cid),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", probe);
+    assert_eq!(probe["kind"], "lakehouse");
+    assert_eq!(probe["rows_seen"], 1);
+
+    let (status, first) = post_json(
+        &app,
+        format!("/api/v1/projects/{}/connectors/{}/sync", pid, cid),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", first);
+    assert_eq!(first["rows_fetched"], 3);
+    assert_eq!(first["records_mapped"], 3);
+    assert_eq!(first["nodes_created"], 3);
+    assert_eq!(first["watermark"], "2026-02-people.json");
+
+    // Second sync sees no new files and skips the graph.
+    let (status, second) = post_json(
+        &app,
+        format!("/api/v1/projects/{}/connectors/{}/sync", pid, cid),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(second["unchanged"], true);
+
+    // A new drop syncs incrementally: only its rows transfer.
+    std::fs::write(
+        lake.join("2026-03-people.jsonl"),
+        "{\"uid\": \"p-4\", \"name\": \"Dee\"}\n",
+    )
+    .unwrap();
+    let (status, third) = post_json(
+        &app,
+        format!("/api/v1/projects/{}/connectors/{}/sync", pid, cid),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", third);
+    assert_eq!(third["rows_fetched"], 1);
+    assert_eq!(third["unchanged"], false);
+    assert_eq!(third["watermark"], "2026-03-people.jsonl");
+}
+
+#[tokio::test]
 async fn test_rest_sync_paginates_and_retries() {
     use relating_connectors::test_stub::{start_json_stub, StubRoute};
     let (stub_base, _script, server) = start_json_stub(vec![(

@@ -50,8 +50,41 @@ pub fn check_query(candidate: &QueryCandidate, features: &CypherFeatures) -> Vec
     let mut out = Vec::new();
     let (file, line) = (candidate.file.as_str(), candidate.line);
 
-    // R-APOC: namespaced procedures must exist on the target.
+    // R-GDS-*: GDS procedures trip Spark connector limitations (double-run
+    // projections, rejected write/mutate modes). These fire instead of the
+    // generic R-PROC below; other gds.* calls keep R-PROC.
     for proc_name in &features.procedures {
+        if crate::remediation::is_gds_projection(proc_name) {
+            out.push(finding(
+                file,
+                line,
+                "R-GDS-CREATE",
+                PortVerdict::NeedsReview,
+                format!(
+                    "GDS projection '{}': the Spark connector runs the query twice (schema inference plus fetch) and the second run fails with 'already exists'",
+                    proc_name
+                ),
+                Some(
+                    "Provide an explicit .schema(...) so the connector skips its inference run, or drop the projection first / guard with gds.graph.exists. GDS reads support a single partition only"
+                        .to_string(),
+                ),
+            ));
+            continue;
+        }
+        if let Some(stream) = crate::remediation::suggest_gds_stream(proc_name) {
+            out.push(finding(
+                file,
+                line,
+                "R-GDS-WRITE",
+                PortVerdict::NeedsRewrite,
+                format!(
+                    "GDS '{}' uses write/mutate mode, rejected in Spark connector read queries",
+                    proc_name
+                ),
+                Some(stream),
+            ));
+            continue;
+        }
         if proc_name.to_lowercase().starts_with("apoc.") {
             out.push(finding(
                 file,
@@ -248,6 +281,36 @@ pub fn check_signal(signal: &CodeSignal) -> Vec<PortFinding> {
             "Inline schema DDL: regenerate from schema-as-code for the target version",
             Some("Export constraints/indexes from Relating schema-as-code".to_string()),
         )],
+        SignalKind::GdsUsage => vec![finding(
+            file,
+            line,
+            "R-GDS",
+            PortVerdict::NeedsReview,
+            "GDS projection or write/mutate usage in application code: the Spark connector double-runs projections and rejects write/mutate modes",
+            Some(
+                "Use stream mode plus an explicit .schema(...), join in Spark, and write results back; GDS reads support a single partition only"
+                    .to_string(),
+            ),
+        )],
+        SignalKind::SparkPartitions => vec![finding(
+            file,
+            line,
+            "R-GDS-PART",
+            PortVerdict::NeedsReview,
+            "Spark read sets partitions explicitly: GDS queries support a single partition only",
+            Some("Leave partitions at 1 for GDS reads; other reads may partition freely".to_string()),
+        )],
+        SignalKind::DatabricksConfig => vec![finding(
+            file,
+            line,
+            "R-DATABRICKS",
+            PortVerdict::NeedsReview,
+            "Databricks compute configuration: the Spark connector works only on Dedicated access mode clusters with the Unrestricted policy, and Unity Catalog is supported in Dedicated mode only",
+            Some(
+                "Create a Dedicated (Single user) access mode cluster with data_security_mode SINGLE_USER and the Unrestricted policy for connector jobs; see Databricks access mode limitations"
+                    .to_string(),
+            ),
+        )],
     }
 }
 
@@ -314,5 +377,92 @@ mod tests {
         };
         let findings = check_signal(&signal);
         assert_eq!(findings[0].verdict, PortVerdict::NeedsReview);
+    }
+
+    #[test]
+    fn test_gds_projection_needs_review_instead_of_proc() {
+        let c = candidate(
+            "CALL gds.graph.project('g', 'Person', 'KNOWS') YIELD graphName RETURN graphName",
+        );
+        let findings = check_query(&c, &extract_features(&c.query));
+        let f = findings
+            .iter()
+            .find(|f| f.rule_id == "R-GDS-CREATE")
+            .unwrap();
+        assert_eq!(f.verdict, PortVerdict::NeedsReview);
+        assert!(f.remediation.as_ref().unwrap().contains(".schema("));
+        assert!(!findings.iter().any(|f| f.rule_id == "R-PROC"));
+    }
+
+    #[test]
+    fn test_gds_write_needs_rewrite_with_stream_variant() {
+        let c = candidate("CALL gds.pageRank.write('g', {writeProperty: 'pr'}) YIELD nodePropertiesWritten RETURN nodePropertiesWritten");
+        let findings = check_query(&c, &extract_features(&c.query));
+        let f = findings
+            .iter()
+            .find(|f| f.rule_id == "R-GDS-WRITE")
+            .unwrap();
+        assert_eq!(f.verdict, PortVerdict::NeedsRewrite);
+        assert!(f
+            .remediation
+            .as_ref()
+            .unwrap()
+            .contains("gds.pageRank.stream"));
+        assert!(!findings.iter().any(|f| f.rule_id == "R-PROC"));
+
+        let c = candidate("CALL gds.louvain.mutate('g', {mutateProperty: 'c'}) YIELD communities RETURN communities");
+        let findings = check_query(&c, &extract_features(&c.query));
+        assert!(findings.iter().any(|f| f.rule_id == "R-GDS-WRITE"));
+    }
+
+    #[test]
+    fn test_gds_stream_keeps_generic_proc_review() {
+        // Stream mode is connector-safe; the generic procedure review stands.
+        let c = candidate("CALL gds.pageRank.stream('g') YIELD nodeId, score RETURN nodeId, score");
+        let findings = check_query(&c, &extract_features(&c.query));
+        assert!(findings.iter().any(|f| f.rule_id == "R-PROC"));
+        assert!(!findings.iter().any(|f| f.rule_id == "R-GDS-WRITE"));
+        assert!(!findings.iter().any(|f| f.rule_id == "R-GDS-CREATE"));
+    }
+
+    #[test]
+    fn test_gds_and_partitions_signals() {
+        let signal = CodeSignal {
+            file: "job.py".to_string(),
+            line: 9,
+            kind: SignalKind::GdsUsage,
+            text: "CALL gds.pageRank.write('g')".to_string(),
+        };
+        let findings = check_signal(&signal);
+        assert_eq!(findings[0].rule_id, "R-GDS");
+        assert_eq!(findings[0].verdict, PortVerdict::NeedsReview);
+
+        let signal = CodeSignal {
+            file: "job.py".to_string(),
+            line: 12,
+            kind: SignalKind::SparkPartitions,
+            text: ".option(\"partitions\", 8)".to_string(),
+        };
+        let findings = check_signal(&signal);
+        assert_eq!(findings[0].rule_id, "R-GDS-PART");
+        assert_eq!(findings[0].verdict, PortVerdict::NeedsReview);
+    }
+
+    #[test]
+    fn test_databricks_signal() {
+        let signal = CodeSignal {
+            file: "main.tf".to_string(),
+            line: 7,
+            kind: SignalKind::DatabricksConfig,
+            text: "data_security_mode = \"USER_ISOLATION\"".to_string(),
+        };
+        let findings = check_signal(&signal);
+        assert_eq!(findings[0].rule_id, "R-DATABRICKS");
+        assert_eq!(findings[0].verdict, PortVerdict::NeedsReview);
+        assert!(findings[0]
+            .remediation
+            .as_ref()
+            .unwrap()
+            .contains("SINGLE_USER"));
     }
 }

@@ -40,6 +40,38 @@ group; totals are exact counts.
 - `materialize: true` creates an isolated sibling project and loads the
   dataset there; the source project is never modified.
 
+## Templates
+
+`template: "northwind-plus"` generates a seeded living-business simulation
+instead of profiling the source (the source project may be empty):
+
+```json
+{
+  "template": "northwind-plus",
+  "seed": 7,
+  "business": {
+    "days": 30,
+    "customers": 20,
+    "products": 15,
+    "suppliers": 5,
+    "orders_per_day": 3,
+    "max_nodes": 50000
+  },
+  "materialize": true
+}
+```
+
+Six processes run per simulated day: customer orders, inventory review
+with purchase orders, multi-level approvals, supplier quotations (cheapest
+wins), deliveries with restock, and fulfillment with shipment tracking.
+Same config always yields the same bytes; every node carries a stable
+`uid`, so template output migrates and verifies like profiled fixtures.
+Labels and relationship types match
+`tests/fixtures/northwind-plus-ontology.json` exactly — import and approve
+that fixture for migration DDL with `uid` primary keys. Unknown template
+names are rejected; node-budget overruns truncate deterministically with
+an explicit note (relationships keep only surviving endpoints).
+
 ## CLI
 
 `relating synth generate --project ID --out FILE [--scale F] [--seed N]

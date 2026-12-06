@@ -1,4 +1,4 @@
-# Data Connectors — SQL and REST Sources
+# Data Connectors — SQL, REST, and Lakehouse Sources
 
 Base path: `/api/v1`. Connectors fetch rows on demand, map them to
 normalized records, and run the standard extract-and-load pipeline against
@@ -9,9 +9,9 @@ incremental syncs.
 ## Registry
 
 - `POST /projects/{id}/connectors` — `{name, kind, config, mapping?,
-  poll_interval_secs?}`. `kind` is `sql` or `rest`; configs validate
-  before persisting (bad configs fail here, never at 2am sync). Duplicate
-  names are rejected per project.
+  poll_interval_secs?}`. `kind` is `sql`, `rest`, or `lakehouse`; configs
+  validate before persisting (bad configs fail here, never at 2am sync).
+  Duplicate names are rejected per project.
 - `GET .../connectors`, `GET .../connectors/{cid}` (cross-project ids
   404), `DELETE .../connectors/{cid}` (204).
 - `GET .../connectors/due` — connectors whose `poll_interval_secs`
@@ -68,6 +68,32 @@ always go direct; remote hosts honor the proxy environment.
 
 `record_path` is a dot path to the record array (empty = root array).
 Non-object items are skipped and counted.
+
+## Lakehouse sources
+
+```json
+{
+  "path": "/data/lake/people",
+  "formats": ["csv", "json", "jsonl"],
+  "max_files": 100,
+  "max_rows_per_file": 10000
+}
+```
+
+Flat-directory lake exports: Spark `df.write.csv/json` output, Delta dump
+files, vendor drops. Files read in sorted filename order; the high-water
+filename is the incremental watermark, so date-partitioned drops
+(`events-2026-01-01.csv`, ...) sync incrementally with zero configuration.
+CSV fields coerce (empty → null, then integer, float, boolean, else
+string); JSON files hold an object or an array of objects; JSONL holds one
+object per non-empty line. Bad rows fail the fetch naming the file (and
+line for JSONL), never partially.
+
+Stated behavior: symlinks and subdirectories are skipped (connectors never
+escape their directory — point at one partition dir per connector);
+non-UTF8 filenames are skipped (they cannot watermark); per-file row caps
+truncate with a flag instead of starving later files. `formats` narrows
+the extensions read (default all three).
 
 ## Sync
 

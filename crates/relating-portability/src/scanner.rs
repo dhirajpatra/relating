@@ -15,6 +15,7 @@ pub enum SourceLanguage {
     Go,
     Rust,
     Cypher,
+    Terraform,
     Unknown,
 }
 
@@ -28,6 +29,9 @@ impl SourceLanguage {
             "go" => Some(Self::Go),
             "rs" => Some(Self::Rust),
             "cypher" | "cyp" => Some(Self::Cypher),
+            // Terraform carries Databricks compute definitions; only
+            // line-level signals are expected there, never Cypher strings.
+            "tf" => Some(Self::Terraform),
             _ => None,
         }
     }
@@ -58,6 +62,14 @@ pub enum SignalKind {
     ApocUsage,
     ConstraintDdl,
     IndexDdl,
+    /// GDS projection constructors and write/mutate calls in code (stream
+    /// calls stay quiet: only the modes the Spark connector rejects fire).
+    GdsUsage,
+    /// An explicit Spark `partitions` read option (GDS reads allow only 1).
+    SparkPartitions,
+    /// Databricks compute / Unity Catalog configuration (the connector
+    /// needs Dedicated access mode).
+    DatabricksConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -143,6 +155,31 @@ fn apoc_re() -> &'static Regex {
 fn ddl_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?i)\bCREATE\s+(CONSTRAINT|INDEX)\b").expect("valid ddl regex"))
+}
+
+fn gds_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\bgds\.(?:graph\.(?:create|project)[a-zA-Z0-9_.]*|[a-zA-Z0-9_.]+\.(?:write|mutate))\b",
+        )
+        .expect("valid gds regex")
+    })
+}
+
+fn spark_partitions_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)\.option\(\s*['"]partitions['"]"#).expect("valid partitions regex")
+    })
+}
+
+fn databricks_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(data_security_mode|access_mode|unity_catalog)\b")
+            .expect("valid databricks regex")
+    })
 }
 
 fn line_number_of(text: &str, byte_offset: usize) -> u32 {
@@ -308,6 +345,15 @@ fn scan_file(root: &Path, path: &Path, scan: &mut RepoScan) {
                 push(SignalKind::IndexDdl, 5);
             }
         }
+        if gds_re().is_match(line) {
+            push(SignalKind::GdsUsage, 6);
+        }
+        if spark_partitions_re().is_match(line) {
+            push(SignalKind::SparkPartitions, 7);
+        }
+        if databricks_re().is_match(line) {
+            push(SignalKind::DatabricksConfig, 8);
+        }
     }
 }
 
@@ -420,5 +466,54 @@ mod tests {
         assert!(!looks_like_cypher("hello world"));
         assert!(!looks_like_cypher("MATCH"));
         assert!(looks_like_cypher("MATCH (n) RETURN n"));
+    }
+
+    #[test]
+    fn test_scan_finds_gds_and_partitions_signals() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("job.py"),
+            "df = spark.read.format(\"org.neo4j.spark.DataSource\") \\\n    .option(\"partitions\", 8) \\\n    .option(\"query\", \"CALL gds.pageRank.write('g') YIELD x RETURN x\") \\\n    .load()\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("stream.py"),
+            "# CALL gds.pageRank.stream('g') stays quiet: stream mode is safe\nprint(\"ok\")\n",
+        )
+        .unwrap();
+        let scan = scan_repository(dir.path()).unwrap();
+        assert!(scan
+            .signals
+            .iter()
+            .any(|s| s.kind == SignalKind::GdsUsage && s.file == "job.py"));
+        assert!(scan
+            .signals
+            .iter()
+            .any(|s| s.kind == SignalKind::SparkPartitions));
+        // Stream-only usage fires no GDS signal.
+        assert!(!scan
+            .signals
+            .iter()
+            .any(|s| s.kind == SignalKind::GdsUsage && s.file == "stream.py"));
+    }
+
+    #[test]
+    fn test_scan_finds_databricks_config_in_terraform() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("main.tf"),
+            "resource \"databricks_cluster\" \"etl\" {\n  data_security_mode = \"USER_ISOLATION\"\n}\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("plain.py"), "print(\"no cluster here\")\n").unwrap();
+        let scan = scan_repository(dir.path()).unwrap();
+        assert_eq!(scan.files_scanned, 2);
+        let signal = scan
+            .signals
+            .iter()
+            .find(|s| s.kind == SignalKind::DatabricksConfig)
+            .unwrap();
+        assert_eq!(signal.file, "main.tf");
+        assert_eq!(signal.line, 2);
     }
 }

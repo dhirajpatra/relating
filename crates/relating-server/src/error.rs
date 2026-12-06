@@ -59,6 +59,9 @@ pub enum AppError {
     #[error("Connector error: {0}")]
     Connectors(#[from] relating_connectors::ConnectorError),
 
+    #[error("Memory error: {0}")]
+    Memory(#[from] relating_memory::MemoryError),
+
     #[error("Internal server error: {0}")]
     Internal(String),
 }
@@ -135,6 +138,13 @@ impl IntoResponse for AppError {
                 "CONNECTOR_UPSTREAM",
                 err.to_string(),
             ),
+            AppError::Memory(relating_memory::MemoryError::NotFound(msg)) => {
+                (StatusCode::NOT_FOUND, "MEMORY_NOT_FOUND", msg.clone())
+            }
+            AppError::Memory(relating_memory::MemoryError::Validation(msg)) => {
+                (StatusCode::BAD_REQUEST, "MEMORY_VALIDATION", msg.clone())
+            }
+            AppError::Memory(err) => (StatusCode::BAD_REQUEST, "MEMORY_ERROR", err.to_string()),
             other => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "INTERNAL_ERROR",

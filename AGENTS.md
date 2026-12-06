@@ -1,6 +1,6 @@
 # AGENTS.md — Contributor and Coding-Agent Conventions
 
-Relating is a Rust workspace (17 crates) + React workbench for graph
+Relating is a Rust workspace (18 crates) + React workbench for graph
 development, GraphRAG, and Relate→Neo4j Aura migration. `README.md` is the
 product doc, `SKILL.md` is the implementation contract — this file is the
 day-to-day contributor cheat sheet: exact commands, layout, and gotchas.
@@ -40,8 +40,8 @@ cargo run -p relating-cli -- portability scan --dir . --emit sarif --out portabi
 | `crates/relating-ai/` | Provider abstraction (mock/openai/ollama/meta) |
 | `crates/relating-ingest/` | Rust-native parsers (CSV/JSON/text/PDF/DOCX), ontology, extraction, loading |
 | `crates/relating-retrieval/` | Embeddings, hybrid retrieval, Q&A, eval |
-| `crates/relating-mcp/` | 12 read-only MCP tools (no write tools yet), stdio + HTTP |
-| `crates/relating-migrate/` | Bolt client, analyze/plan/execute/verify/rollback |
+| `crates/relating-mcp/` | 12 read-only + 2 gated write MCP tools, stdio + HTTP |
+| `crates/relating-migrate/` | Bolt client, analyze/plan/execute/verify/rollback, Spark pre-flight |
 | `crates/relating-schema/` | Schema-as-code docs, diff, conformance |
 | `crates/relating-portability/` | Repo scanner, rules, remediation, SARIF |
 | `crates/relating-cli/` | `relating` binary: validate, aura, portability, eval, shadow, … |
@@ -49,10 +49,11 @@ cargo run -p relating-cli -- portability scan --dir . --emit sarif --out portabi
 | `crates/relating-debug/` | GraphRAG traces + diagnosis |
 | `crates/relating-synth/` | Synthetic fixture generation |
 | `crates/relating-advisor/` | Perf/cost rules, sizing, measurements |
-| `crates/relating-connectors/` | SQL (sqlite/postgres/mysql) + REST sources, mapping, test stub |
+| `crates/relating-connectors/` | SQL (sqlite/postgres/mysql) + REST + lakehouse sources, mapping, test stub |
+| `crates/relating-memory/` | Agent memory store (concepts, queries, episodes, runs) |
 | `sdks/python/` · `sdks/typescript/` | Zero-dep API clients; target flip + typed errors |
 | `web/` | React + TypeScript workbench (12 tabs), served from `web/dist` when built |
-| `tests/fixtures/` | Deterministic seed fixtures (`aura-fill-ontology.json`) |
+| `tests/fixtures/` | Deterministic seed fixtures (`aura-fill-` + `northwind-plus-ontology.json`) |
 | `docs/api/` | Per-area API contracts — update with every endpoint change |
 | `docker/` | One folder + Dockerfile per compose service |
 

@@ -17,7 +17,7 @@ Relating is a local-first, AI-native graph development and GraphRAG workbench. I
 
 ## Use case
 
-Relating is a local-first, AI-native graph development and GraphRAG workbench: create isolated projects, ingest CSV/JSON/text/PDF/DOCX plus SQL databases and REST APIs, propose and approve an ontology with AI, extract entities and relationships, explore with Cypher, build hybrid retrieval and grounded Q&A, connect agents over MCP, and migrate approved data to Neo4j Aura with continuous delta sync. Teams get OIDC single sign-on, role-based access, and hash-chained audit logs; applications integrate through the Python and TypeScript SDKs. The relationships that matter are each project's own domain entities and their connections (people, documents, products, papers, or whatever the project ontology defines), plus provenance links from every node/relationship back to its source chunk and file.
+Relating is a local-first, AI-native graph development and GraphRAG workbench: create isolated projects, ingest CSV/JSON/text/PDF/DOCX plus SQL databases, REST APIs, and lakehouse file drops, propose and approve an ontology with AI, extract entities and relationships, explore with Cypher, build hybrid retrieval and grounded Q&A, connect agents over MCP with governed memory and write tools, and migrate approved data to Neo4j Aura with continuous delta sync and Spark pre-flight. Teams get OIDC single sign-on, role-based access, and hash-chained audit logs; applications integrate through the Python and TypeScript SDKs. The relationships that matter are each project's own domain entities and their connections (people, documents, products, papers, or whatever the project ontology defines), plus provenance links from every node/relationship back to its source chunk and file.
 
 ## How it uses Relate
 
@@ -37,7 +37,7 @@ Then open http://127.0.0.1:8080 for the workbench (API + UI, data in `./data`, o
 
 ## Where the data lives
 
-`data/projects/<project-id>/graph.rl` — one single-file Relate store per project (data root overridable via `RELATING_DATA_DIR`).
+`data/projects/<project-id>/graph.rl` — one single-file Relate store per project (data root overridable via `RELATING_DATA_DIR`). Agent memory lives beside it in `memory.rl` and is never migrated.
 
 ---
 
@@ -65,9 +65,10 @@ see [docs/api/ci.md](docs/api/ci.md)).
 
 **Status: milestones A–E, releases R1–R6, and enterprise E1–E3 are implemented** —
 projects, ingestion, ontology, graph explorer, Cypher, embeddings, retrieval,
-grounded Q&A, evaluation, MCP agent server (read-only tools), Aura migration
-over Bolt, schema-as-code, portability compiler, CI/CD gates, shadow testing,
-graph debugger, synthetic data, and the performance advisor. Also implemented:
+grounded Q&A, evaluation, MCP agent server (12 read-only + 2 approval-gated
+write tools), Aura migration over Bolt, schema-as-code, portability compiler,
+CI/CD gates, shadow testing, graph debugger, synthetic data, and the
+performance advisor. Also implemented:
 Relate↔Aura backend flip without query rewrites ([backend_flip.md](docs/api/backend_flip.md)),
 Aura vector-index and tier-capacity fit checks, PDF/DOCX ingestion,
 merge-upsert migration disclosure, migration rollback, count/hash/degree
@@ -76,8 +77,14 @@ secrets plus PostgreSQL provisioning ([postgres.md](docs/postgres.md),
 [secrets.md](docs/secrets.md)). Enterprise additions: continuous delta sync
 with versioned conflict handling and drift detection ([migration.md](docs/api/migration.md)),
 OIDC single sign-on with RBAC and hash-chained audit export ([auth.md](docs/api/auth.md)),
-SQL + REST data connectors with incremental ingest ([connectors.md](docs/api/connectors.md)),
+SQL + REST + lakehouse-file data connectors with incremental ingest ([connectors.md](docs/api/connectors.md)),
 and zero-dependency Python/TypeScript SDKs (`sdks/python`, `sdks/typescript`).
+Aura-adoption additions: Spark connector pre-flight (mixed-type detection,
+explicit-schema export, `script.N` DDL options), GDS/Databricks portability
+rules ([portability.md](docs/api/portability.md)), agent memory with a
+rehearse-then-act loop ([memory.md](docs/api/memory.md)), and the NorthWind
+PLUS living-business template with a deterministic fixture
+(`tests/fixtures/northwind-plus-ontology.json`).
 See [Visual overview](#visual-overview) and the [API docs](docs/api/) for
 details.
 
@@ -161,6 +168,7 @@ It is not a banking application and must not bake any single industry ontology i
    - Support local and hosted inference through provider adapters.
    - Expose project-scoped tools through MCP.
    - Connect compatible clients such as Claude Code, Codex, Cursor, and other MCP clients.
+   - Keep agent memory (learned concepts, proven Cypher, question history, rehearsal runs) in a per-project Relate store that never migrates.
    - Provide CLI and SDK access for scripts and applications.
 
 3. **Relate-to-Neo4j Aura Migration Assistant**
@@ -172,6 +180,7 @@ It is not a banking application and must not bake any single industry ontology i
    - Verify counts, content hashes, relationship degrees, properties, constraints, and indexes.
    - Roll back a migration by removing exactly the records it created.
    - Produce a migration manifest and audit report.
+   - Pre-flight Apache Spark connector reads: mixed-type detection, explicit-schema export, and `script.N` DDL options.
 
 Relating must remain useful when a user never migrates to Aura.
 
@@ -202,7 +211,8 @@ flowchart TB
     APP --> AI["AI service<br/>chat · embed · extract · judge"]
     APP --> ING["Ingestion<br/>parse · chunk · extract · load"]
     APP --> RAG["Retrieval<br/>vector · keyword · hybrid"]
-    G --> STORES["Project-scoped Relate stores<br/>.rl files"]
+    G --> STORES["Project-scoped Relate stores<br/>graph.rl files"]
+    G --> MEM["Agent memory<br/>memory.rl (never migrated)"]
     G --> AURA["Neo4j Aura<br/>approved migrations"]
     APP --> META[("Metadata<br/>SQLite local")]
     AI -.-> OLL["Ollama / OpenAI / mock<br/>(mock: testing only)"]
@@ -310,7 +320,7 @@ Relating should expose an MCP server so compatible agent hosts can connect to a 
 - Separate write tools requiring explicit policy and user approval.
 - Tool descriptions and JSON schemas that are stable and documented.
 
-Initial MCP tools:
+Read-only MCP tools (always registered):
 - `list_projects`
 - `get_project_summary`
 - `get_graph_schema`
@@ -324,10 +334,15 @@ Initial MCP tools:
 - `analyze_aura_compatibility`
 - `preview_migration`
 
-Write tools (`ingest_source`, `write_cypher`, `create_ontology_revision`,
-`execute_approved_migration`) are **not implemented yet** — the server is
-read-only over MCP today. When they land they will be separate, disabled
-unless explicitly enabled, and approval-gated per the security rules below.
+Write MCP tools (registered only when explicitly enabled):
+- `write_cypher` — local project store only, `confirm: true` required.
+- `record_memory` — agent memory store (`memory.rl`), never the domain graph.
+
+Enable writes with `--allow-writes` (stdio) or `RELATING_MCP_WRITES=1`
+(HTTP); HTTP session callers need an editor grant for write-tool calls,
+and every call is audit-logged. `ingest_source`,
+`create_ontology_revision`, and `execute_approved_migration` are **not
+implemented yet** — the server answers them as unknown methods.
 
 Security rules:
 - Do not expose database credentials or provider API keys to the agent.
@@ -385,10 +400,10 @@ A user must be able to:
 - Docker Compose and documented local setup.
 
 **P1 — next**
-- MCP write tools with policy approvals (read-only tools are done; see above).
-- SQL and REST connectors.
-- Incremental ingestion and change detection.
-- Team workspaces, OIDC, RBAC, audit exports.
+- Remaining MCP write tools with policy approvals (`write_cypher` and `record_memory` are done; see above).
+- SQL, REST, and lakehouse connectors (done).
+- Incremental ingestion and change detection (done: connector watermarks, delta sync, change feed).
+- Team workspaces, OIDC, RBAC, audit exports (done; see E2).
 - Advanced reranking and retrieval evaluation.
 - Tauri desktop packaging.
 - Kubernetes deployment.
@@ -451,7 +466,7 @@ flowchart TB
 1. Create and validate a destination connection.
 2. Inspect source graph schema and target database capabilities.
 3. Capture a consistent source snapshot or define the supported consistency boundary.
-4. Analyse labels, relationship types, property types, constraints, indexes, and Cypher usage.
+4. Analyse labels, relationship types, property types, constraints, indexes, and Cypher usage (plus advisory Spark connector findings that never block approval).
 5. Classify each issue using the capability registry.
 6. Produce a plan with counts, transformations, warnings, and estimated batches.
 7. Execute a dry run with no remote mutation.
@@ -488,6 +503,7 @@ Incremental synchronization is on-demand delta sync, not real-time streaming rep
 - Project-level data isolation, including MCP session scoping per project.
 - Read-only defaults for Cypher and MCP.
 - Explicit confirmation for graph writes and Aura migration.
+- MCP write tools register only with `--allow-writes` (stdio) or `RELATING_MCP_WRITES=1` (HTTP); session callers need editor grants and every call is audit-logged.
 - Query timeout, result limits, rate limits (5-strikes 401 lockout), and upload limits.
 - Hash-chained, append-only audit log for access, logins, grants, ingestion, graph writes, and migrations, with JSON/CSV export and chain verification.
 - No third-party model transmission without provider configuration and user/admin consent.
@@ -502,7 +518,7 @@ Start with a small number of crates and modules. Expand only when boundaries are
 ```text
 relating/
 ├── web/                     # React + TypeScript workbench (12 tabs)
-├── crates/                  # 17 workspace crates
+├── crates/                  # 18 workspace crates
 │   ├── relating-core/       # domain types, secrets, env config
 │   ├── relating-metadata/   # SQLite runtime store + Postgres provisioning
 │   ├── relating-server/     # Axum REST API + binaries
@@ -519,9 +535,10 @@ relating/
 │   ├── relating-debug/      # GraphRAG traces + diagnosis
 │   ├── relating-synth/      # synthetic fixture generation
 │   ├── relating-advisor/    # perf/cost rules, sizing, measurements
-│   └── relating-connectors/ # SQL + REST sources, mapping, test stub
+│   ├── relating-connectors/ # SQL + REST + lakehouse sources, mapping, test stub
+│   └── relating-memory/     # agent memory store (concepts, queries, episodes, runs)
 ├── sdks/                    # zero-dep API clients (python, typescript)
-├── tests/fixtures/          # deterministic seed fixtures (aura-fill ontology)
+├── tests/fixtures/          # deterministic seed fixtures (aura-fill + northwind-plus ontologies)
 ├── docs/api/                # per-area API contracts
 ├── .github/workflows/       # CI gates, Aura nightly, releases
 ├── start.sh                 # one-command local start

@@ -414,7 +414,164 @@ fn object_schema(properties: Value, required: &[&str]) -> Value {
     })
 }
 
+/// Write-tool gate: registration keeps write tools out of `tools/list`, and
+/// this fails closed at call time so a misbuilt registry still cannot write.
+fn require_writes(state: &McpState) -> Result<(), McpError> {
+    if state.writes_enabled {
+        Ok(())
+    } else {
+        Err(McpError::Unauthorized(
+            "Write tools are disabled: restart with --allow-writes (stdio) or RELATING_MCP_WRITES=1 (HTTP)".to_string(),
+        ))
+    }
+}
+
+/// Best-effort audit for MCP writes; a failing audit store never fails the
+/// write it records.
+async fn audit_write(state: &McpState, project: &ProjectId, tool: &str, detail: &str) {
+    if let Err(e) = relating_metadata::append_audit(
+        &state.pool,
+        "mcp-agent",
+        &format!("mcp.{}", tool),
+        &format!("/mcp/projects/{}/tools/{}", project, tool),
+        "ok",
+        detail,
+    )
+    .await
+    {
+        tracing::warn!("mcp audit append failed: {}", e);
+    }
+}
+
+async fn write_cypher_fn(
+    state: &McpState,
+    project: &ProjectId,
+    args: &Value,
+) -> Result<String, McpError> {
+    require_writes(state)?;
+    require_project(state, project).await?;
+    let query = arg_str(args, "query")
+        .filter(|q| !q.trim().is_empty())
+        .ok_or_else(|| McpError::InvalidArguments("Missing required 'query'".to_string()))?;
+    if query.len() > relating_memory::MAX_CYPHER_LEN {
+        return Err(McpError::InvalidArguments(format!(
+            "Query exceeds {} characters",
+            relating_memory::MAX_CYPHER_LEN
+        )));
+    }
+    let confirm = args
+        .get("confirm")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !confirm {
+        return Err(McpError::InvalidArguments(
+            "Graph writes require explicit confirmation: set 'confirm' to true".to_string(),
+        ));
+    }
+    let mut params = HashMap::new();
+    if let Some(Value::Object(map)) = args.get("params") {
+        for (k, v) in map {
+            params.insert(k.clone(), v.clone());
+        }
+    }
+    // Local domain store only: remote writes stay in the approval-gated
+    // migration flow, never behind an agent tool argument.
+    let graph_path = state.project_graph_path(project);
+    let result = state.graph.execute_write(&graph_path, &query, params)?;
+    audit_write(
+        state,
+        project,
+        "write_cypher",
+        &format!(
+            "{} node(s), {} relationship(s) created",
+            result.nodes_created, result.relationships_created
+        ),
+    )
+    .await;
+    to_pretty(&result)
+}
+
+async fn record_memory_fn(
+    state: &McpState,
+    project: &ProjectId,
+    args: &Value,
+) -> Result<String, McpError> {
+    require_writes(state)?;
+    require_project(state, project).await?;
+    let collection = arg_str(args, "collection")
+        .ok_or_else(|| McpError::InvalidArguments("Missing required 'collection'".to_string()))?;
+    let input = args.get("input").cloned().unwrap_or(Value::Null);
+    let mem_path = state.project_memory_path(project);
+    let graph = state.graph.as_ref();
+    let (record, detail) = match collection.as_str() {
+        "concept" => {
+            let parsed: relating_memory::ConceptInput = serde_json::from_value(input)
+                .map_err(|e| McpError::InvalidArguments(format!("Invalid concept input: {}", e)))?;
+            let concept = relating_memory::record_concept(graph, &mem_path, &parsed)?;
+            let detail = format!("concept '{}'", concept.uid);
+            (to_pretty(&concept)?, detail)
+        }
+        "query" => {
+            let parsed: relating_memory::QueryInput = serde_json::from_value(input)
+                .map_err(|e| McpError::InvalidArguments(format!("Invalid query input: {}", e)))?;
+            let query = relating_memory::record_query(graph, &mem_path, &parsed)?;
+            let detail = format!("query '{}'", query.uid);
+            (to_pretty(&query)?, detail)
+        }
+        "episode" => {
+            let parsed: relating_memory::EpisodeInput = serde_json::from_value(input)
+                .map_err(|e| McpError::InvalidArguments(format!("Invalid episode input: {}", e)))?;
+            let episode = relating_memory::record_episode(graph, &mem_path, &parsed)?;
+            let detail = format!("episode '{}'", episode.uid);
+            (to_pretty(&episode)?, detail)
+        }
+        "run" => {
+            let parsed: relating_memory::RunInput = serde_json::from_value(input)
+                .map_err(|e| McpError::InvalidArguments(format!("Invalid run input: {}", e)))?;
+            let run = relating_memory::record_run(graph, &mem_path, &parsed)?;
+            let detail = format!("run '{}'", run.uid);
+            (to_pretty(&run)?, detail)
+        }
+        "query_verify" => {
+            let uid = input.get("uid").and_then(|v| v.as_str()).ok_or_else(|| {
+                McpError::InvalidArguments("query_verify needs {'uid': <query uid>}".to_string())
+            })?;
+            let query = relating_memory::verify_query(graph, &mem_path, uid)?;
+            let detail = format!("verified query '{}'", query.uid);
+            (to_pretty(&query)?, detail)
+        }
+        "run_status" => {
+            let (uid, status) = input
+                .get("uid")
+                .and_then(|v| v.as_str())
+                .zip(input.get("status").and_then(|v| v.as_str()))
+                .ok_or_else(|| {
+                    McpError::InvalidArguments(
+                        "run_status needs {'uid': <run uid>, 'status': <status>}".to_string(),
+                    )
+                })?;
+            let run = relating_memory::update_run_status(graph, &mem_path, uid, status)?;
+            let detail = format!("run '{}' -> {}", run.uid, run.status);
+            (to_pretty(&run)?, detail)
+        }
+        other => {
+            return Err(McpError::InvalidArguments(format!(
+                "Unknown collection '{}': use concept, query, episode, run, query_verify, or run_status",
+                other
+            )));
+        }
+    };
+    audit_write(state, project, "record_memory", &detail).await;
+    Ok(record)
+}
+
 pub fn build_registry() -> ToolRegistry {
+    build_registry_with_options(false)
+}
+
+/// Build the tool registry: 12 read-only tools, plus `write_cypher` and
+/// `record_memory` when writes are explicitly enabled.
+pub fn build_registry_with_options(writes_enabled: bool) -> ToolRegistry {
     define_tool!(
         ListProjects,
         "list_projects",
@@ -551,6 +708,34 @@ pub fn build_registry() -> ToolRegistry {
         preview_migration_fn
     );
 
+    define_tool!(
+        WriteCypher,
+        "write_cypher",
+        "Run a Cypher write against the LOCAL project store with bound parameters. Requires confirm=true. Remote/Aura writes are not available over MCP; use the approval-gated migration flow.",
+        object_schema(
+            serde_json::json!({
+                "query": {"type": "string", "description": "Cypher write statement"},
+                "params": {"type": "object", "description": "Bound parameters"},
+                "confirm": {"type": "boolean", "description": "Must be true; the explicit write approval"},
+            }),
+            &["query", "confirm"]
+        ),
+        write_cypher_fn
+    );
+    define_tool!(
+        RecordMemory,
+        "record_memory",
+        "Record agent memory: concept, query, episode, run (creates), or query_verify {uid} / run_status {uid, status} (updates). Writes to the project's memory store, never the domain graph.",
+        object_schema(
+            serde_json::json!({
+                "collection": {"type": "string", "enum": ["concept", "query", "episode", "run", "query_verify", "run_status"]},
+                "input": {"type": "object", "description": "Collection-shaped input object"},
+            }),
+            &["collection", "input"]
+        ),
+        record_memory_fn
+    );
+
     let mut registry = ToolRegistry::new();
     registry.register(Arc::new(ListProjects));
     registry.register(Arc::new(GetProjectSummary));
@@ -564,5 +749,287 @@ pub fn build_registry() -> ToolRegistry {
     registry.register(Arc::new(GetEvaluationReport));
     registry.register(Arc::new(AnalyzeAuraCompatibility));
     registry.register(Arc::new(PreviewMigration));
+    if writes_enabled {
+        registry.register(Arc::new(WriteCypher));
+        registry.register(Arc::new(RecordMemory));
+    }
     registry
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{dispatch_request, JsonRpcRequest};
+    use relating_core::{AiProviderConfig, Project};
+    use relating_metadata::{init_in_memory_db, insert_project};
+
+    async fn test_setup(writes_enabled: bool) -> (McpState, ProjectId, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = init_in_memory_db().await.unwrap();
+        let project = Project {
+            id: ProjectId::new(),
+            name: "MCP Writes".to_string(),
+            description: String::new(),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            ai_config: AiProviderConfig::mock(),
+        };
+        insert_project(&pool, &project).await.unwrap();
+        let state = McpState {
+            pool,
+            graph: Arc::new(relating_graph::RelateBackend::new()),
+            data_dir: dir.path().to_path_buf(),
+            mcp_token: None,
+            writes_enabled,
+        };
+        let id = project.id;
+        (state, id, dir)
+    }
+
+    fn call_params(name: &str, arguments: Value) -> Value {
+        serde_json::json!({"name": name, "arguments": arguments})
+    }
+
+    async fn call_tool(
+        state: &McpState,
+        project: &ProjectId,
+        registry: &ToolRegistry,
+        name: &str,
+        arguments: Value,
+    ) -> Value {
+        let req = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(1)),
+            method: "tools/call".to_string(),
+            params: call_params(name, arguments),
+        };
+        let resp = dispatch_request(state, project, registry, req)
+            .await
+            .unwrap();
+        resp.result.unwrap()
+    }
+
+    fn tool_error(result: &Value) -> String {
+        assert_eq!(
+            result.get("isError"),
+            Some(&serde_json::Value::Bool(true)),
+            "expected tool error, got {}",
+            result
+        );
+        result["content"][0]["text"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn test_registry_gates_write_tools() {
+        let read_only = build_registry();
+        assert_eq!(read_only.definitions().len(), 12);
+        assert!(read_only.get("write_cypher").is_none());
+        assert!(read_only.get("record_memory").is_none());
+
+        let read_write = build_registry_with_options(true);
+        assert_eq!(read_write.definitions().len(), 14);
+        assert!(read_write.get("write_cypher").is_some());
+        assert!(read_write.get("record_memory").is_some());
+    }
+
+    #[tokio::test]
+    async fn test_write_cypher_fails_closed_when_disabled() {
+        let (state, project, _dir) = test_setup(false).await;
+        // Even a misbuilt registry cannot write: the call-time gate fires.
+        let registry = build_registry_with_options(true);
+        let result = call_tool(
+            &state,
+            &project,
+            &registry,
+            "write_cypher",
+            serde_json::json!({"query": "CREATE (n:Nope)", "confirm": true}),
+        )
+        .await;
+        assert!(tool_error(&result).contains("disabled"), "{}", result);
+        assert!(!state.project_graph_path(&project).exists());
+    }
+
+    #[tokio::test]
+    async fn test_write_cypher_requires_confirm_then_writes() {
+        let (state, project, _dir) = test_setup(true).await;
+        let registry = build_registry_with_options(true);
+
+        let result = call_tool(
+            &state,
+            &project,
+            &registry,
+            "write_cypher",
+            serde_json::json!({"query": "CREATE (n:Hesitant)", "confirm": false}),
+        )
+        .await;
+        assert!(tool_error(&result).contains("confirm"), "{}", result);
+        assert!(!state.project_graph_path(&project).exists());
+
+        let result = call_tool(
+            &state,
+            &project,
+            &registry,
+            "write_cypher",
+            serde_json::json!({
+                "query": "CREATE (n:City {name: $name})",
+                "params": {"name": "Lisbon"},
+                "confirm": true
+            }),
+        )
+        .await;
+        assert!(result.get("isError").is_none(), "{}", result);
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("nodes_created"), "{}", text);
+
+        // The write landed in this project's store and this one only.
+        let back = state
+            .graph
+            .execute_read(
+                &state.project_graph_path(&project),
+                "MATCH (n:City) RETURN n.name AS name",
+                HashMap::new(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(back.rows.len(), 1);
+        assert_eq!(back.rows[0]["name"], "Lisbon");
+    }
+
+    #[tokio::test]
+    async fn test_write_cypher_rejects_unknown_project() {
+        let (state, _project, _dir) = test_setup(true).await;
+        let registry = build_registry_with_options(true);
+        let result = call_tool(
+            &state,
+            &ProjectId::new(),
+            &registry,
+            "write_cypher",
+            serde_json::json!({"query": "CREATE (n:X)", "confirm": true}),
+        )
+        .await;
+        assert!(tool_error(&result).contains("not in scope"), "{}", result);
+    }
+
+    #[tokio::test]
+    async fn test_record_memory_roundtrip() {
+        let (state, project, _dir) = test_setup(true).await;
+        let registry = build_registry_with_options(true);
+
+        let result = call_tool(
+            &state,
+            &project,
+            &registry,
+            "record_memory",
+            serde_json::json!({"collection": "concept", "input": {"name": "Order"}}),
+        )
+        .await;
+        let concept: serde_json::Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        let concept_uid = concept["uid"].as_str().unwrap().to_string();
+
+        let result = call_tool(
+            &state,
+            &project,
+            &registry,
+            "record_memory",
+            serde_json::json!({"collection": "query", "input": {
+                "name": "open orders",
+                "cypher": "MATCH (o:Order) RETURN o",
+                "concepts": [concept_uid]
+            }}),
+        )
+        .await;
+        let query: serde_json::Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        let query_uid = query["uid"].as_str().unwrap().to_string();
+
+        let result = call_tool(
+            &state,
+            &project,
+            &registry,
+            "record_memory",
+            serde_json::json!({"collection": "query_verify", "input": {"uid": query_uid}}),
+        )
+        .await;
+        let verified: serde_json::Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(verified["verified"], true);
+
+        let result = call_tool(
+            &state,
+            &project,
+            &registry,
+            "record_memory",
+            serde_json::json!({"collection": "run", "input": {
+                "kind": "rehearsal", "summary": "Rehearse fulfillment"
+            }}),
+        )
+        .await;
+        let run: serde_json::Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(run["status"], "planned");
+
+        let result = call_tool(
+            &state,
+            &project,
+            &registry,
+            "record_memory",
+            serde_json::json!({"collection": "run_status",
+                "input": {"uid": run["uid"], "status": "passed"}}),
+        )
+        .await;
+        let updated: serde_json::Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(updated["status"], "passed");
+
+        // Unknown collections and bad links fail without writing.
+        let result = call_tool(
+            &state,
+            &project,
+            &registry,
+            "record_memory",
+            serde_json::json!({"collection": "dream", "input": {}}),
+        )
+        .await;
+        assert!(
+            tool_error(&result).contains("Unknown collection"),
+            "{}",
+            result
+        );
+        let result = call_tool(
+            &state,
+            &project,
+            &registry,
+            "record_memory",
+            serde_json::json!({"collection": "query", "input": {
+                "name": "orphan", "cypher": "MATCH (n) RETURN n",
+                "concepts": ["mc-nope"]
+            }}),
+        )
+        .await;
+        assert!(tool_error(&result).contains("does not exist"), "{}", result);
+
+        // Memory landed in memory.rl, never in the domain store.
+        assert!(state.project_memory_path(&project).exists());
+        assert!(!state.project_graph_path(&project).exists());
+    }
+
+    #[tokio::test]
+    async fn test_write_tool_calls_are_audited() {
+        let (state, project, _dir) = test_setup(true).await;
+        let registry = build_registry_with_options(true);
+        call_tool(
+            &state,
+            &project,
+            &registry,
+            "write_cypher",
+            serde_json::json!({"query": "CREATE (n:Audited)", "confirm": true}),
+        )
+        .await;
+        let events = relating_metadata::list_audit(&state.pool, None, Some("mcp-agent"), 10)
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].action, "mcp.write_cypher");
+    }
 }

@@ -21,6 +21,10 @@ pub struct McpState {
     /// API server's `AppState.api_token`. `None` disables the HTTP transport.
     /// The stdio transport is local-only and ignores this field.
     pub mcp_token: Option<String>,
+    /// Write tools (`write_cypher`, `record_memory`) register and run only
+    /// when this is true. stdio enables it with `--allow-writes`, HTTP with
+    /// `RELATING_MCP_WRITES=1`. Default false: the server is read-only.
+    pub writes_enabled: bool,
 }
 
 impl McpState {
@@ -29,6 +33,13 @@ impl McpState {
             .join("projects")
             .join(id.to_string())
             .join("graph.rl")
+    }
+
+    pub fn project_memory_path(&self, id: &ProjectId) -> PathBuf {
+        self.data_dir
+            .join("projects")
+            .join(id.to_string())
+            .join(relating_memory::MEMORY_STORE_FILENAME)
     }
 }
 
@@ -244,8 +255,13 @@ pub async fn dispatch_request(
             id,
             -32601,
             format!(
-                "Method '{}' not supported (read-only tool server)",
-                req.method
+                "Method '{}' not supported ({} tool server)",
+                req.method,
+                if state.writes_enabled {
+                    "read-write"
+                } else {
+                    "read-only"
+                }
             ),
         )),
     }
@@ -279,6 +295,7 @@ mod tests {
             graph: Arc::new(RelateBackend::new()),
             data_dir,
             mcp_token: None,
+            writes_enabled: false,
         };
         (state, project.id)
     }

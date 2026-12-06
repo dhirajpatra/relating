@@ -11,6 +11,7 @@ pub mod evaluations;
 pub mod graph;
 pub mod health;
 pub mod ingest;
+pub mod memory;
 pub mod migrations;
 pub mod ontology;
 pub mod portability;
@@ -466,6 +467,14 @@ pub fn create_router(state: AppState) -> Router {
             post(migrations::analyze_migration_handler),
         )
         .route(
+            "/projects/:id/migrations/spark-schema",
+            get(migrations::spark_schema_handler),
+        )
+        .route(
+            "/projects/:id/migrations/:mid/spark-scripts",
+            get(migrations::spark_scripts_handler),
+        )
+        .route(
             "/projects/:id/migrations/plan",
             post(migrations::plan_migration_handler),
         )
@@ -553,6 +562,35 @@ pub fn create_router(state: AppState) -> Router {
             "/projects/:id/debug/trace",
             post(debug::debug_trace_handler),
         )
+        // Agent memory: ontology cache, proven queries, episodes, runs
+        .route(
+            "/projects/:id/memory/concepts",
+            get(memory::list_concepts_handler).post(memory::create_concept_handler),
+        )
+        .route(
+            "/projects/:id/memory/queries",
+            get(memory::list_queries_handler).post(memory::create_query_handler),
+        )
+        .route(
+            "/projects/:id/memory/queries/:uid/verify",
+            post(memory::verify_query_handler),
+        )
+        .route(
+            "/projects/:id/memory/episodes",
+            get(memory::list_episodes_handler).post(memory::create_episode_handler),
+        )
+        .route(
+            "/projects/:id/memory/runs",
+            get(memory::list_runs_handler).post(memory::create_run_handler),
+        )
+        .route(
+            "/projects/:id/memory/runs/:uid",
+            get(memory::get_run_handler),
+        )
+        .route(
+            "/projects/:id/memory/runs/:uid/status",
+            post(memory::update_run_status_handler),
+        )
         // R6: synthetic data and performance advisor
         .route("/projects/:id/synth/profile", post(synth::profile_handler))
         .route(
@@ -569,6 +607,7 @@ pub fn create_router(state: AppState) -> Router {
         graph: state.graph.clone(),
         data_dir: state.data_dir.clone(),
         mcp_token: relating_mcp::mcp_token_from_env(),
+        writes_enabled: relating_mcp::mcp_writes_from_env(),
     };
 
     let router = Router::new().nest("/api/v1", api_routes);

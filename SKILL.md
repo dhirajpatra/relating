@@ -101,11 +101,15 @@ Initial read-only tools:
 - `analyze_aura_compatibility`
 - `preview_migration`
 
-Write tools are not implemented yet — the server is read-only over MCP
-today. When they land (`ingest_source`, `write_cypher`,
-`create_ontology_revision`, `execute_approved_migration`), they must be
-separate and disabled unless explicitly authorized. Never present them as
-working until they are implemented, tested, and documented.
+Write tools `write_cypher` (local domain store only, `confirm: true`
+required) and `record_memory` (agent memory store) are implemented, tested,
+and documented: they register only when explicitly authorized
+(`--allow-writes` for stdio, `RELATING_MCP_WRITES=1` for HTTP), fail closed
+at call time when disabled, require an editor grant for HTTP session
+callers, and audit every call. `ingest_source`,
+`create_ontology_revision`, and `execute_approved_migration` are not
+implemented yet — the server answers them as unknown methods. Never
+present them as working until they are implemented, tested, and documented.
 
 MCP security:
 - Bind each connection to an authenticated identity and authorized project scope.
@@ -307,7 +311,14 @@ Use versioned routes and typed request/response schemas. Suggested routes:
 - `POST /api/v1/migrations/{id}/verify`
 - `POST /api/v1/migrations/{id}/rollback` (completed/verified/failed only)
 - `GET /api/v1/migrations/{id}/report`
+- `GET /api/v1/projects/{id}/migrations/spark-schema`
+- `GET /api/v1/projects/{id}/migrations/{id}/spark-scripts`
 - `POST /api/v1/projects/{id}/portability/scan?format=sarif`
+- `GET+POST /api/v1/projects/{id}/memory/concepts`
+- `GET+POST /api/v1/projects/{id}/memory/queries` (`?concept=` for proven)
+- `POST /api/v1/projects/{id}/memory/queries/{uid}/verify`
+- `GET+POST /api/v1/projects/{id}/memory/episodes`
+- `GET+POST /api/v1/projects/{id}/memory/runs`, `GET .../runs/{uid}`, `POST .../runs/{uid}/status`
 
 Long-running work returns a job ID and exposes progress through polling or SSE. Do not hold an HTTP request open for an entire ingestion or migration.
 
@@ -329,6 +340,13 @@ At minimum, automate:
 - Record retrieval/evaluation traces.
 - Connect MCP client in read-only mode and enforce project scope.
 - Reject MCP write calls when write permission is disabled.
+- Register MCP write tools only when enabled; require confirm for
+  write_cypher, an editor grant for session callers, and audit calls.
+- Flag GDS projection/write-mode and Databricks config issues in scans.
+- Export an explicit Spark schema and script.N DDL without blocking Aura.
+- Record and verify agent memory without touching the domain graph.
+- Generate the northwind-plus template deterministically and import its fixture.
+- Sync lakehouse files incrementally by filename watermark.
 - Aura analysis produces compatibility findings.
 - Dry run performs no remote mutation.
 - Approved migration is idempotent and resumable.

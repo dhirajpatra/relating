@@ -1,12 +1,12 @@
 use crate::protocol::{dispatch_request, JsonRpcRequest, JsonRpcResponse, McpState, ToolRegistry};
-use crate::tools::build_registry;
+use crate::tools::build_registry_with_options;
 use relating_core::ProjectId;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 /// Newline-delimited JSON-RPC over stdio (the MCP local-agent transport).
 /// Logs go to stderr; stdout carries only protocol messages.
 pub async fn run_stdio(state: McpState, project: ProjectId) -> Result<(), String> {
-    let registry = build_registry();
+    let registry = build_registry_with_options(state.writes_enabled);
     run_stdio_with_registry(state, project, &registry).await
 }
 

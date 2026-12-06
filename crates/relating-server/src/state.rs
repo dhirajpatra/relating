@@ -91,4 +91,9 @@ impl AppState {
     pub fn project_graph_path(&self, id: &ProjectId) -> PathBuf {
         self.project_dir(id).join("graph.rl")
     }
+
+    pub fn project_memory_path(&self, id: &ProjectId) -> PathBuf {
+        self.project_dir(id)
+            .join(relating_memory::MEMORY_STORE_FILENAME)
+    }
 }

@@ -16,6 +16,7 @@ relating-graph = { workspace = true }
 relating-ai = { workspace = true }
 relating-retrieval = { workspace = true }
 relating-migrate = { workspace = true }
+relating-memory = { workspace = true }
 tokio = { workspace = true }
 axum = { workspace = true }
 async-trait = { workspace = true }

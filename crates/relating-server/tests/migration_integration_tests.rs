@@ -929,3 +929,124 @@ async fn test_stable_rescan_has_no_skip_or_dupe_after_concurrent_write() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn test_spark_schema_export_flags_mixed_types() {
+    let (app, _dir) = setup_test_app().await;
+    let (status, proj) = post_json(
+        &app,
+        "/api/v1/projects".to_string(),
+        json!({"name": "Spark Types"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let pid = proj["id"].as_str().unwrap().to_string();
+
+    // One property, two Spark types: LONG on one node, STRING on another.
+    let (status, _) = post_json(
+        &app,
+        format!("/api/v1/projects/{}/cypher/write", pid),
+        json!({"query": "CREATE (:Person {uid: 'Person:1', age: 30}), (:Person {uid: 'Person:2', age: 'thirty'})"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, schema) = get_json(
+        &app,
+        format!("/api/v1/projects/{}/migrations/spark-schema", pid),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(schema["report"]["recommended_strategy"], "string");
+    let conflicts = schema["report"]["conflicts"].as_array().unwrap();
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0]["subject"], "Person.age");
+    // The export pins the conflicted column to STRING with a copy-paste schema.
+    let labels = schema["label_schemas"].as_array().unwrap();
+    let person = labels.iter().find(|s| s["label"] == "Person").unwrap();
+    assert!(person["ddl"].as_str().unwrap().contains("`age` STRING"));
+    assert!(person["scala"].as_str().unwrap().contains("StructType"));
+
+    // Analysis surfaces the same conflict as an advisory finding — and it
+    // never becomes a migration blocker.
+    let (status, analysis) = post_json(
+        &app,
+        format!("/api/v1/projects/{}/migrations/analyze", pid),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let spark_findings: Vec<&Value> = analysis["source_findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["category"] == "spark_types")
+        .collect();
+    assert_eq!(spark_findings.len(), 1);
+    assert_eq!(spark_findings[0]["verdict"], "REQUIRES_MANUAL_REVIEW");
+}
+
+#[tokio::test]
+async fn test_spark_scripts_render_plan_ddl_as_script_options() {
+    std::env::set_var(TEST_PASSWORD_ENV, "test-password");
+    let (uri, server, _fake_state) = start_fake_bolt().await;
+
+    let (app, _dir) = setup_test_app().await;
+    let (status, proj) = post_json(
+        &app,
+        "/api/v1/projects".to_string(),
+        json!({"name": "Spark Scripts"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let pid = proj["id"].as_str().unwrap().to_string();
+
+    let (status, _) = post_json(
+        &app,
+        format!("/api/v1/projects/{}/cypher/write", pid),
+        json!({"query": "CREATE (:Person {uid: 'Person:1', name: 'Ada'})"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, conn) = post_json(
+        &app,
+        format!("/api/v1/projects/{}/connections/aura", pid),
+        json!({
+            "name": "fake",
+            "uri": uri,
+            "username": "neo4j",
+            "auth_env_var": TEST_PASSWORD_ENV
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let cid = conn["id"].as_str().unwrap().to_string();
+
+    let (status, planned) = post_json(
+        &app,
+        format!("/api/v1/projects/{}/migrations/plan", pid),
+        json!({"connection_id": cid}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let mid = planned["migration"]["id"].as_str().unwrap().to_string();
+
+    let (status, scripts) = get_json(
+        &app,
+        format!("/api/v1/projects/{}/migrations/{}/spark-scripts", pid, mid),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let options = scripts["options"].as_array().unwrap();
+    assert!(!options.is_empty());
+    assert_eq!(options[0]["key"], "script.1");
+    assert!(options[0]["value"].as_str().unwrap().contains("CONSTRAINT"));
+    assert!(scripts["scala_snippet"]
+        .as_str()
+        .unwrap()
+        .contains("script.1"));
+    assert!(scripts["note"].as_str().unwrap().contains("5.5"));
+
+    server.abort();
+}

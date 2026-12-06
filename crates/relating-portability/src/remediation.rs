@@ -41,6 +41,44 @@ pub fn rewrite_legacy_constraint(query: &str) -> Option<String> {
     ))
 }
 
+/// Suggest the `stream` variant of a GDS `write`/`mutate` procedure: the
+/// Spark connector rejects those modes in read queries, so callers must
+/// stream, join in Spark, and write the results back. Returns None for
+/// procedures that are already stream-safe (or not GDS at all).
+pub fn suggest_gds_stream(procedure: &str) -> Option<String> {
+    let trimmed = procedure.trim().trim_end_matches(';');
+    if !trimmed.to_ascii_lowercase().starts_with("gds.") {
+        return None;
+    }
+    let mut segments: Vec<&str> = trimmed.split('.').collect();
+    let last = segments.last()?.to_ascii_lowercase();
+    if last != "write" && last != "mutate" {
+        return None;
+    }
+    segments.pop();
+    segments.push("stream");
+    Some(format!(
+        "Rewrite to stream mode (`{}`), join the result in Spark, and write it back with the connector — GDS write/mutate modes are rejected in connector read queries and GDS reads support a single partition only",
+        segments.join(".")
+    ))
+}
+
+/// True for GDS in-memory projection constructors (`gds.graph.create*` and
+/// `gds.graph.project*`): the Spark connector runs the query twice (schema
+/// inference plus fetch), so the second run fails with "already exists".
+pub fn is_gds_projection(procedure: &str) -> bool {
+    let mut segments = procedure.trim().split('.');
+    matches!(
+        (
+            segments.next().map(str::to_ascii_lowercase),
+            segments.next().map(str::to_ascii_lowercase),
+            segments.next().map(str::to_ascii_lowercase),
+        ),
+        (Some(a), Some(b), Some(c))
+            if a == "gds" && b == "graph" && (c == "create" || c == "project")
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -70,5 +108,38 @@ mod tests {
     #[test]
     fn test_legacy_rewrite_rejects_non_match() {
         assert!(rewrite_legacy_constraint("MATCH (n) RETURN n").is_none());
+    }
+
+    #[test]
+    fn test_gds_stream_suggestion() {
+        let out = suggest_gds_stream("gds.pageRank.write").unwrap();
+        assert!(out.contains("gds.pageRank.stream"), "{}", out);
+        assert!(out.contains("single partition"), "{}", out);
+        let out = suggest_gds_stream("gds.louvain.mutate").unwrap();
+        assert!(out.contains("gds.louvain.stream"), "{}", out);
+        assert!(suggest_gds_stream("gds.pageRank.stream").is_none());
+        assert!(suggest_gds_stream("gds.graph.project").is_none());
+        assert!(suggest_gds_stream("apoc.meta.schema").is_none());
+    }
+
+    #[test]
+    fn test_gds_projection_detection() {
+        for proc in [
+            "gds.graph.project",
+            "gds.graph.create",
+            "gds.graph.create.cypher",
+            "GDS.GRAPH.PROJECT",
+        ] {
+            assert!(is_gds_projection(proc), "{}", proc);
+        }
+        for proc in [
+            "gds.pageRank.stream",
+            "gds.graph.exists",
+            "gds.graph.drop",
+            "apoc.meta.schema",
+            "db.labels",
+        ] {
+            assert!(!is_gds_projection(proc), "{}", proc);
+        }
     }
 }

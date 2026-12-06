@@ -7,8 +7,9 @@ use chrono::Utc;
 use relating_core::{Project, ProjectId};
 use relating_metadata::{get_project as db_get_project, insert_project as db_insert_project};
 use relating_synth::{
-    generate_dataset, materialize_dataset, profile_graph, EdgeCase, GraphProfile,
-    MaterializeOutcome, SynthConfig, SynthDataset, SynthStats,
+    generate_business_dataset, generate_dataset, materialize_dataset, profile_graph,
+    BusinessConfig, EdgeCase, GraphProfile, MaterializeOutcome, SynthConfig, SynthDataset,
+    SynthStats, TEMPLATE_NORTHWIND_PLUS,
 };
 use serde::{Deserialize, Serialize};
 
@@ -28,6 +29,15 @@ pub struct GenerateRequest {
     pub target_name: Option<String>,
     #[serde(default)]
     pub include_dataset: bool,
+    /// Named template instead of profile-based generation. Today only
+    /// `northwind-plus` (seeded living-business simulation); the source
+    /// project is not profiled and may be empty.
+    #[serde(default)]
+    pub template: Option<String>,
+    /// Template parameters; when absent, template defaults apply with the
+    /// top-level `seed`. A supplied `business.seed` wins over `seed`.
+    #[serde(default)]
+    pub business: Option<BusinessConfig>,
 }
 
 fn default_scale() -> f64 {
@@ -84,7 +94,24 @@ pub async fn generate_handler(
         .ok_or_else(|| AppError::NotFound(format!("Project with ID '{}' not found", project_id)))?;
 
     let graph_path = state.project_graph_path(&project_id);
-    let profile = profile_graph(state.graph.as_ref(), &graph_path)?;
+    // Templates generate from their own spec, never from the source profile.
+    let template = payload
+        .template
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+    if let Some(name) = template {
+        if name != TEMPLATE_NORTHWIND_PLUS {
+            return Err(AppError::BadRequest(format!(
+                "Unknown synth template '{}': the only template today is '{}'",
+                name, TEMPLATE_NORTHWIND_PLUS
+            )));
+        }
+    }
+    let mut business = payload.business.unwrap_or_default();
+    if payload.template.is_some() && business.seed == 0 && payload.seed != 0 {
+        business.seed = payload.seed;
+    }
 
     let config = SynthConfig {
         scale: payload.scale,
@@ -92,7 +119,35 @@ pub async fn generate_handler(
         edge_cases: payload.edge_cases,
         max_nodes: payload.max_nodes.unwrap_or(50_000),
     };
-    let dataset = generate_dataset(&profile, &config)?;
+    // Templates generate from their own spec and skip source profiling, so
+    // the summary describes the template output with zeroed source totals.
+    let (dataset, profile_summary) = match template {
+        Some(_) => {
+            let dataset = generate_business_dataset(&business)?;
+            let summary = ProfileSummary {
+                labels: dataset.stats.per_label.keys().cloned().collect(),
+                rel_types: dataset.stats.per_type.keys().cloned().collect(),
+                total_nodes: 0,
+                total_relationships: 0,
+            };
+            (dataset, summary)
+        }
+        None => {
+            let profile = profile_graph(state.graph.as_ref(), &graph_path)?;
+            let dataset = generate_dataset(&profile, &config)?;
+            let summary = ProfileSummary {
+                labels: profile.labels.iter().map(|l| l.label.clone()).collect(),
+                rel_types: profile
+                    .rel_types
+                    .iter()
+                    .map(|r| r.rel_type.clone())
+                    .collect(),
+                total_nodes: profile.total_nodes,
+                total_relationships: profile.total_relationships,
+            };
+            (dataset, summary)
+        }
+    };
 
     let sample_nodes: Vec<serde_json::Value> = dataset
         .nodes
@@ -112,13 +167,20 @@ pub async fn generate_handler(
         let now = Utc::now();
         let target = Project {
             id: ProjectId::new(),
-            name: payload
-                .target_name
-                .unwrap_or_else(|| format!("{}-synth-{}", project.name, payload.seed)),
-            description: format!(
-                "Synthetic fixture generated from '{}' (seed {})",
-                project.name, payload.seed
-            ),
+            name: payload.target_name.unwrap_or_else(|| match template {
+                Some(name) => format!("{}-{}-{}", project.name, name, business.seed),
+                None => format!("{}-synth-{}", project.name, payload.seed),
+            }),
+            description: match template {
+                Some(name) => format!(
+                    "Synthetic fixture from template '{}' (seed {})",
+                    name, business.seed
+                ),
+                None => format!(
+                    "Synthetic fixture generated from '{}' (seed {})",
+                    project.name, payload.seed
+                ),
+            },
             created_at: now,
             updated_at: now,
             ai_config: project.ai_config.clone(),
@@ -134,16 +196,7 @@ pub async fn generate_handler(
     Ok((
         StatusCode::CREATED,
         Json(GenerateResponse {
-            profile_summary: ProfileSummary {
-                labels: profile.labels.iter().map(|l| l.label.clone()).collect(),
-                rel_types: profile
-                    .rel_types
-                    .iter()
-                    .map(|r| r.rel_type.clone())
-                    .collect(),
-                total_nodes: profile.total_nodes,
-                total_relationships: profile.total_relationships,
-            },
+            profile_summary,
             stats: dataset.stats.clone(),
             notes: dataset.notes.clone(),
             sample_nodes,

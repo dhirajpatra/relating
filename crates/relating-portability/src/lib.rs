@@ -7,7 +7,9 @@ pub mod scanner;
 
 pub use cypher::{extract_features, split_statements, CypherFeatures};
 pub use error::PortError;
-pub use remediation::{rewrite_legacy_constraint, rewrite_periodic_commit};
+pub use remediation::{
+    is_gds_projection, rewrite_legacy_constraint, rewrite_periodic_commit, suggest_gds_stream,
+};
 pub use report::{
     build_report, to_sarif, GeneratedTest, PortSummary, PortableReport, TestAssertion,
     MAX_GENERATED_TESTS,

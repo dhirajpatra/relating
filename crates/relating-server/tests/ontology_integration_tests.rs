@@ -176,3 +176,56 @@ async fn test_aura_fill_fixture_seeds_graph_deterministically() {
     assert_eq!(ing["nodes_created"], 8);
     assert_eq!(ing["relationships_created"], 6);
 }
+
+#[tokio::test]
+async fn test_northwind_plus_fixture_imports_and_approves() {
+    // The shipped template fixture must always deserialize into the current
+    // schema struct, import cleanly, and approve — or the deterministic
+    // business seed silently rots.
+    let workspace_fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/northwind-plus-ontology.json");
+    let raw = std::fs::read_to_string(&workspace_fixture)
+        .expect("northwind-plus fixture must exist next to the workspace tests dir");
+    let mut fixture: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    fixture.as_object_mut().unwrap().remove("_comment");
+    let schema: relating_core::OntologySchema = serde_json::from_value(fixture).unwrap();
+    assert_eq!(schema.entities.len(), 10);
+    assert_eq!(schema.relationships.len(), 12);
+    // Every entity keys on uid so migration DDL constrains merge keys.
+    for entity in &schema.entities {
+        assert!(
+            entity
+                .properties
+                .iter()
+                .any(|p| p.name == "uid" && p.is_primary_key),
+            "entity {} lacks a uid primary key",
+            entity.label
+        );
+    }
+
+    let (app, _dir) = setup_test_app().await;
+    let (status, proj) = post_json(
+        &app,
+        "/api/v1/projects".to_string(),
+        json!({"name": "NorthWind PLUS"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let pid = proj["id"].as_str().unwrap().to_string();
+
+    let (status, onto) = post_json(
+        &app,
+        format!("/api/v1/projects/{}/ontology/import", pid),
+        json!({"schema": schema}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let oid = onto["id"].as_str().unwrap().to_string();
+    let (status, _) = post_json(
+        &app,
+        format!("/api/v1/projects/{}/ontology/approve", pid),
+        json!({"ontology_id": oid}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}

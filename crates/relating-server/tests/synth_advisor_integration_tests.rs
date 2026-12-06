@@ -153,6 +153,99 @@ async fn test_synth_profile_generate_materialize() {
 }
 
 #[tokio::test]
+async fn test_northwind_plus_template_generates_and_materializes() {
+    let (app, _dir) = setup_test_app().await;
+    let pid = create_project(&app).await;
+    // No seeding: templates skip source profiling, so the source may be empty.
+
+    let (status, gen) = post_json(
+        &app,
+        format!("/api/v1/projects/{}/synth/generate", pid),
+        json!({
+            "template": "northwind-plus",
+            "seed": 7,
+            "business": {"days": 10, "customers": 5, "products": 4, "suppliers": 2, "orders_per_day": 2},
+            "materialize": true,
+            "include_dataset": true
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    // All ten business labels land in the sibling target.
+    for label in [
+        "Customer",
+        "CustomerOrder",
+        "Product",
+        "InventoryLevel",
+        "Supplier",
+        "PurchaseOrder",
+        "Approval",
+        "Quotation",
+        "Delivery",
+        "Shipment",
+    ] {
+        assert!(
+            gen["stats"]["per_label"].get(label).is_some(),
+            "missing label {}",
+            label
+        );
+    }
+    let target_id = gen["target_project_id"].as_str().unwrap();
+    assert_eq!(
+        gen["materialized"]["nodes_created"],
+        gen["stats"]["node_count"]
+    );
+    assert!(
+        gen["materialized"]["relationships_created"]
+            .as_i64()
+            .unwrap()
+            > 0
+    );
+    let first_node = gen["dataset"]["nodes"][0].clone();
+
+    // Same seed regenerates identically.
+    let (status, gen2) = post_json(
+        &app,
+        format!("/api/v1/projects/{}/synth/generate", pid),
+        json!({
+            "template": "northwind-plus",
+            "seed": 7,
+            "business": {"days": 10, "customers": 5, "products": 4, "suppliers": 2, "orders_per_day": 2},
+            "include_dataset": true
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(gen2["stats"], gen["stats"]);
+    assert_eq!(gen2["dataset"]["nodes"][0], first_node);
+
+    // The materialized target holds real graph data; the source stays empty.
+    let (status, detail) = get_json(&app, format!("/api/v1/projects/{}", target_id)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(detail["schema"]["node_count"], gen["stats"]["node_count"]);
+    let (status, detail) = get_json(&app, format!("/api/v1/projects/{}", pid)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(detail["schema"]["node_count"], 0);
+
+    // Unknown templates and bad business configs are rejected.
+    let (status, _) = post_json(
+        &app,
+        format!("/api/v1/projects/{}/synth/generate", pid),
+        json!({"template": "bank-heist"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, err) = post_json(
+        &app,
+        format!("/api/v1/projects/{}/synth/generate", pid),
+        json!({"template": "northwind-plus", "business": {"days": 0}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["code"], "SYNTH_ERROR");
+}
+
+#[tokio::test]
 async fn test_advisor_static_and_measured() {
     std::env::set_var(TEST_PASSWORD_ENV, "test-password");
     let (uri, server, _state) = start_fake_bolt().await;

@@ -8,6 +8,7 @@ pub mod execute;
 pub mod packstream;
 pub mod plan;
 pub mod proxy;
+pub mod spark;
 pub mod verify;
 
 pub use analysis::{
@@ -43,6 +44,12 @@ pub use plan::{
     MigrationPlan, DEFAULT_BATCH_SIZE, MAX_RECOMMENDED_BATCH_SIZE,
 };
 pub use proxy::{apply_proxy_limit, proxied_read, summarize_write_meta};
+pub use spark::{
+    label_schemas, resolve_spark_type, scala_data_type, scan_spark_types, spark_type_findings,
+    spark_type_of, spark_write_scripts, SparkColumn, SparkConflict, SparkLabelSchema,
+    SparkReadStrategy, SparkScriptOption, SparkTypeReport, SparkWriteScripts, SPARK_COLUMN_CAP,
+    SPARK_CONFLICT_CAP, SPARK_SCAN_PER_LABEL,
+};
 pub use verify::{
     uid_list_hash, verify_migration, CountCheck, DegreeCheck, DegreeExpectation, HashCheck,
     SampleExpectation, SourceCounts, VerificationReport, MAX_HASH_UIDS_PER_LABEL,

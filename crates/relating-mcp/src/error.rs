@@ -29,6 +29,9 @@ pub enum McpError {
     #[error("Migration error: {0}")]
     Migrate(#[from] relating_migrate::MigrateError),
 
+    #[error("Memory error: {0}")]
+    Memory(#[from] relating_memory::MemoryError),
+
     #[error("Internal error: {0}")]
     Internal(String),
 }

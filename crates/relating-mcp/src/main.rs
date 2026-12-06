@@ -7,16 +7,19 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 fn usage() -> ! {
-    eprintln!("relating-mcp — Relating MCP server (read-only project tools)");
+    eprintln!("relating-mcp — Relating MCP server (read-only unless --allow-writes)");
     eprintln!();
     eprintln!("Usage:");
     eprintln!(
-        "  relating-mcp --stdio --project <PROJECT_ID> [--data-dir DIR] [--database-url URL]"
+        "  relating-mcp --stdio --project <PROJECT_ID> [--data-dir DIR] [--database-url URL] [--allow-writes]"
     );
     eprintln!();
     eprintln!("Transports:");
     eprintln!("  stdio   local agents on this machine (this binary)");
     eprintln!("  HTTP    served by relating-server at POST /mcp (bearer token + project header)");
+    eprintln!();
+    eprintln!("Write tools (write_cypher, record_memory) register only with");
+    eprintln!("--allow-writes here, or RELATING_MCP_WRITES=1 for the HTTP transport.");
     std::process::exit(2);
 }
 
@@ -29,6 +32,7 @@ async fn main() {
     let mut project: Option<String> = None;
     let mut data_dir: Option<String> = None;
     let mut database_url: Option<String> = None;
+    let mut allow_writes = false;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -36,6 +40,7 @@ async fn main() {
             "--project" => project = args.next(),
             "--data-dir" => data_dir = args.next(),
             "--database-url" => database_url = args.next(),
+            "--allow-writes" => allow_writes = true,
             "-h" | "--help" => usage(),
             _ => {
                 eprintln!("Unknown argument: {}", arg);
@@ -86,6 +91,7 @@ async fn main() {
         graph: Arc::new(RelateBackend::new()),
         data_dir,
         mcp_token: None,
+        writes_enabled: allow_writes,
     };
 
     if let Err(e) = run_stdio(state, project_id).await {

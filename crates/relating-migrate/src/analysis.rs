@@ -164,6 +164,13 @@ pub async fn analyze_project_with_options(
     let shapes = scan_property_shapes(graph, graph_path, PROPERTY_SCAN_SAMPLE_LIMIT);
     source_findings.extend(property_shape_findings(&shapes));
 
+    // Spark connector pre-flight: per-property type conflicts break Spark
+    // schema inference (ClassCastException) but never the Aura migration,
+    // so these findings stay advisory and out of the blocker set.
+    let spark =
+        crate::spark::scan_spark_types(graph, graph_path, crate::spark::SPARK_SCAN_PER_LABEL);
+    source_findings.extend(crate::spark::spark_type_findings(&spark));
+
     // Tier capacity pre-flight: source size vs the tier's published caps.
     if let Some(tier) = tier.as_ref() {
         source_findings.extend(check_capacity_fit(

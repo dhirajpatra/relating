@@ -15,14 +15,15 @@ use relating_metadata::{
     list_migrations as db_list_migrations, update_migration,
 };
 use relating_migrate::{
-    analyze_project_with_options, dry_run, is_hash_fallback_uid, json_to_bolt,
+    analyze_project_with_options, dry_run, is_hash_fallback_uid, json_to_bolt, label_schemas,
     migrate_node_batch_with_options, migrate_relationship_batch_with_options,
     preview_migration_with_options, propagate_node_deletes, propagate_rel_deletes,
-    rollback_migration, source_blockers_for_dry_run, uid_list_hash, vector_blockers_for_project,
-    verify_migration, AnalysisOptions, BoltValue, CompatFinding, DegreeExpectation, DryRunReport,
-    MigrationPlan, Neo4jBackend, RollbackOutcome, SampleExpectation, SourceCounts,
+    rollback_migration, scan_spark_types, source_blockers_for_dry_run, spark_write_scripts,
+    uid_list_hash, vector_blockers_for_project, verify_migration, AnalysisOptions, BoltValue,
+    CompatFinding, DegreeExpectation, DryRunReport, MigrationPlan, Neo4jBackend, RollbackOutcome,
+    SampleExpectation, SourceCounts, SparkLabelSchema, SparkTypeReport, SparkWriteScripts,
     VerificationReport, DEFAULT_BATCH_SIZE, MAX_HASH_UIDS_PER_LABEL, MIGRATION_TAG_PROPERTY,
-    UPDATED_AT_PROPERTY, VERSION_PROPERTY,
+    SPARK_SCAN_PER_LABEL, UPDATED_AT_PROPERTY, VERSION_PROPERTY,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -155,6 +156,47 @@ pub async fn analyze_migration_handler(
         target_reachable: report.target_reachable,
         target_agent: report.target_agent,
     }))
+}
+
+#[derive(Serialize)]
+pub struct SparkSchemaResponse {
+    pub report: SparkTypeReport,
+    pub label_schemas: Vec<SparkLabelSchema>,
+}
+
+/// Explicit Spark schema export: per-property types sampled from the source
+/// graph plus copy-paste `.schema(...)` snippets. Read-only; mixed types are
+/// reported, never coerced.
+pub async fn spark_schema_handler(
+    State(state): State<AppState>,
+    Path(id_str): Path<String>,
+) -> Result<Json<SparkSchemaResponse>, AppError> {
+    let project_id = parse_project(&id_str)?;
+    require_project(&state, &project_id).await?;
+    let graph_path = state.project_graph_path(&project_id);
+    let report = scan_spark_types(state.graph.as_ref(), &graph_path, SPARK_SCAN_PER_LABEL);
+    let label_schemas = label_schemas(&report);
+    Ok(Json(SparkSchemaResponse {
+        report,
+        label_schemas,
+    }))
+}
+
+/// Write-side DDL as Spark `script.N` options, rendered from the stored
+/// migration plan. Read-only; the plan itself is untouched.
+pub async fn spark_scripts_handler(
+    State(state): State<AppState>,
+    Path((id_str, mid_str)): Path<(String, String)>,
+) -> Result<Json<SparkWriteScripts>, AppError> {
+    let _project_id = parse_project(&id_str)?;
+    let mid = MigrationId::parse(&mid_str).map_err(|e| {
+        AppError::BadRequest(format!("Invalid Migration UUID '{}': {}", mid_str, e))
+    })?;
+    let migration = db_get_migration(&state.pool, &mid)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("Migration '{}' not found", mid)))?;
+    let plan = parse_plan(&migration)?;
+    Ok(Json(spark_write_scripts(&plan.ddl_statements)))
 }
 
 pub async fn plan_migration_handler(

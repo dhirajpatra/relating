@@ -218,6 +218,24 @@ async fn test_mcp_http_auth_and_scope() {
     assert_eq!(status, StatusCode::OK);
     assert!(resp.get("error").is_some());
 
+    // Both write tools stay unregistered unless writes are enabled.
+    let (status, resp) = mcp_call(
+        &app,
+        &pid,
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "record_memory", "arguments": {}}
+        }),
+        Some(MCP_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(resp.get("error").is_some());
+    assert!(resp["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("Unknown tool"));
+
     // Health is public and reports read-only mode.
     let res = app
         .oneshot(

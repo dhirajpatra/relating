@@ -1,4 +1,4 @@
-//! Data connectors: SQL database and REST API sources with managed sync.
+//! Data connectors: SQL database, REST API, and lakehouse file sources with managed sync.
 //!
 //! Connectors fetch rows on demand (`POST .../sync`), map them to normalized
 //! records, and run the standard extract-and-load pipeline against the
@@ -15,8 +15,8 @@ use axum::http::StatusCode;
 use axum::{Extension, Json};
 use chrono::Utc;
 use relating_connectors::{
-    fetch_rest_rows, fetch_sql_rows, map_rows_to_records, rows_content_hash, FieldMapping,
-    RestConfig, RowMap, SqlConfig,
+    fetch_lakehouse_rows, fetch_rest_rows, fetch_sql_rows, map_rows_to_records, rows_content_hash,
+    FieldMapping, LakehouseConfig, RestConfig, RowMap, SqlConfig,
 };
 use relating_core::ActorContext;
 use relating_core::{ProjectId, Source, SourceId, SourceStatus};
@@ -44,7 +44,7 @@ async fn require_project(state: &AppState, id: &ProjectId) -> Result<(), AppErro
 #[derive(Deserialize)]
 pub struct CreateConnectorRequest {
     pub name: String,
-    /// `sql` or `rest`.
+    /// `sql`, `rest`, or `lakehouse`.
     pub kind: String,
     pub config: serde_json::Value,
     #[serde(default)]
@@ -72,6 +72,13 @@ fn validate_sql_config(value: &serde_json::Value) -> Result<SqlConfig, AppError>
             validate_auth_env_var(Some(var.to_string()))?;
         }
     }
+    Ok(config)
+}
+
+fn validate_lakehouse_config(value: &serde_json::Value) -> Result<LakehouseConfig, AppError> {
+    let config: LakehouseConfig = serde_json::from_value(value.clone())
+        .map_err(|e| AppError::BadRequest(format!("Invalid lakehouse config: {}", e)))?;
+    config.validate()?;
     Ok(config)
 }
 
@@ -119,14 +126,15 @@ pub async fn create_connector_handler(
         ));
     }
     let kind = payload.kind.trim().to_ascii_lowercase();
-    if kind != "sql" && kind != "rest" {
+    if kind != "sql" && kind != "rest" && kind != "lakehouse" {
         return Err(AppError::BadRequest(
-            "Connector kind must be 'sql' or 'rest'".to_string(),
+            "Connector kind must be 'sql', 'rest', or 'lakehouse'".to_string(),
         ));
     }
     // Validate before persisting: bad configs fail here, never at 2am sync.
     match kind.as_str() {
         "sql" => validate_sql_config(&payload.config).map(|_| ())?,
+        "lakehouse" => validate_lakehouse_config(&payload.config).map(|_| ())?,
         _ => validate_rest_config(&payload.config).map(|_| ())?,
     };
     let mapping = parse_mapping(payload.mapping.as_ref())?;
@@ -241,6 +249,33 @@ pub async fn test_connector_handler(
                 detail: format!("Connected to {}", config.redacted_url()),
             }))
         }
+        "lakehouse" => {
+            let mut config = validate_lakehouse_config(&connector.config)?;
+            // Probe ignores watermarks: one file, one row, zero writes.
+            config.max_files = Some(1);
+            config.max_rows_per_file = Some(1);
+            let fetch = fetch_lakehouse_rows(&config, None)?;
+            let columns = fetch
+                .rows
+                .first()
+                .map(|row| {
+                    let mut keys: Vec<String> = row.keys().cloned().collect();
+                    keys.sort();
+                    keys
+                })
+                .unwrap_or_default();
+            Ok(Json(ConnectorTestReport {
+                ok: true,
+                kind: "lakehouse".to_string(),
+                rows_seen: fetch.rows.len(),
+                columns,
+                detail: format!(
+                    "Read {} file(s) from {}",
+                    fetch.files_read.len(),
+                    config.path
+                ),
+            }))
+        }
         _ => {
             let mut config = validate_rest_config(&connector.config)?;
             config.pagination = Some(relating_connectors::PaginationConfig {
@@ -325,6 +360,11 @@ pub async fn sync_connector_handler(
         "sql" => {
             let config = validate_sql_config(&connector.config)?;
             let fetch = fetch_sql_rows(&config, watermark.as_deref()).await?;
+            (fetch.rows, fetch.new_watermark)
+        }
+        "lakehouse" => {
+            let config = validate_lakehouse_config(&connector.config)?;
+            let fetch = fetch_lakehouse_rows(&config, watermark.as_deref())?;
             (fetch.rows, fetch.new_watermark)
         }
         _ => {
